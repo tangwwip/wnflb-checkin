@@ -160,6 +160,9 @@ def check_logged_in(html):
 
 def extract_message(html):
     """提取 Discuz 提示信息页的正文（登录失败/成功提示、签到提示等）。"""
+    # 提示语后面常跟着一段 document.write 的 JS 尾巴，先剥掉脚本/样式再取正文
+    html = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL | re.IGNORECASE)
+    html = re.sub(r"<style[^>]*>.*?</style>", "", html, flags=re.DOTALL | re.IGNORECASE)
     # 方式1: <div id="messagetext"> ... </div>
     m = re.search(r'id="messagetext"[^>]*>(.*?)</div>\s*</div>', html, re.DOTALL)
     if m:
@@ -259,42 +262,76 @@ def extract_login_fields(html):
     )
 
 
+_OCR_ENGINE = None
+
+
+def get_ocr():
+    """懒加载 ddddocr（模型初始化较慢，只加载一次）"""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        try:
+            import ddddocr  # 仅在需要验证码时才 import
+        except ImportError:
+            print("  [验证码] 未安装 ddddocr，请先 pip install ddddocr")
+            return None
+        _OCR_ENGINE = ddddocr.DdddOcr(show_ad=False)
+    return _OCR_ENGINE
+
+
+def fetch_captcha_image(session, idhash):
+    """
+    拉一张验证码图片，返回 bytes（失败返回 None）。
+    论坛/WAF 对 seccode 图片接口要求同源 Referer，否则返回 Access Denied。
+    注意：这个请求会往 session 里写入 seccode<idhash> cookie，
+    服务端校验验证码时就是拿它跟用户输入比对，所以必须先拉图再提交。
+    """
+    update = str(int(time.time() * 1000))
+    img_url = (
+        f"{BASE_URL}/misc.php?mod=seccode"
+        f"&update={update}&idhash={idhash}"
+    )
+    try:
+        r = session.get(img_url, timeout=TIMEOUT, headers={"Referer": LOGIN_PAGE_URL})
+    except requests.RequestException as e:
+        print(f"  [验证码] 拉取图片异常: {e}")
+        return None
+    if r.status_code != 200 or len(r.content) < 100:
+        print(f"  [验证码] 拉取图片失败(status={r.status_code}, len={len(r.content)})")
+        return None
+    # 校验确实是图片（PNG/JPEG 魔数），避免把 Access Denied 当图片识别
+    if r.content[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1"):
+        print(f"  [验证码] 返回非图片(可能被拦截), len={len(r.content)}")
+        return None
+    return r.content
+
+
+def solve_captcha_once(session, idhash):
+    """拉一张图并识别一次，返回 (code, img_bytes)；失败返回 (None, None)"""
+    ocr = get_ocr()
+    if ocr is None:
+        return None, None
+    img = fetch_captcha_image(session, idhash)
+    if not img:
+        return None, None
+    try:
+        code = ocr.classification(img).strip()
+    except Exception as e:
+        print(f"  [验证码] 识别异常: {e}")
+        return None, None
+    print(f"  [验证码] idhash={idhash} 识别结果: {code!r}")
+    return (code or None), img
+
+
 def solve_captcha(session, cap):
     """
-    拉取验证码图片并用 ddddocr 识别。
-    多次重试（每次换一张新图），提高识别率。
+    兼容旧调用：对同一个 idhash 反复换图识别，最多 3 次。
     返回识别出的验证码字符串，失败返回 None。
     """
-    try:
-        import ddddocr  # 仅在需要验证码时才 import
-    except ImportError:
-        print("  [验证码] 未安装 ddddocr，请先 pip install ddddocr")
-        return None
-
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    # 论坛/WAF 对 seccode 图片接口要求同源 Referer，否则返回 Access Denied
-    headers = {"Referer": LOGIN_PAGE_URL}
     for attempt in range(1, 4):
-        try:
-            update = str(int(time.time() * 1000))
-            img_url = (
-                f"{BASE_URL}/misc.php?mod=seccode"
-                f"&update={update}&idhash={cap['idhash']}"
-            )
-            r = session.get(img_url, timeout=TIMEOUT, headers=headers)
-            # 校验确实是图片（PNG/JPEG 魔数），避免把 Access Denied 当图片识别
-            if r.status_code != 200 or len(r.content) < 100:
-                print(f"  [验证码] 第 {attempt} 次拉取图片失败(status={r.status_code}, len={len(r.content)})")
-                continue
-            if r.content[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1"):
-                print(f"  [验证码] 第 {attempt} 次返回非图片(可能被拦截), len={len(r.content)}")
-                continue
-            code = ocr.classification(r.content).strip()
+        code, _ = solve_captcha_once(session, cap["idhash"])
+        if code:
             print(f"  [验证码] 第 {attempt} 次识别结果: {code!r}")
-            if code:
-                return code
-        except Exception as e:
-            print(f"  [验证码] 第 {attempt} 次识别异常: {e}")
+            return code
     return None
 
 
@@ -367,6 +404,8 @@ def _submit_login(session, formhash, loginhash, username="", password="",
             data["seccodeverify"] = seccode
             if seccodehash:
                 data["seccodehash"] = seccodehash
+                # 登录页验证码的隐藏域之一，浏览器会一起提交，缺了服务端可能判定验证码无效
+                data["seccodemodid"] = "member::logging"
 
     login_url = (
         f"{BASE_URL}/member.php?mod=logging&action=login"
@@ -407,15 +446,70 @@ def _submit_login(session, formhash, loginhash, username="", password="",
     return False, (msg or "登录失败（未进入登录态）"), txt
 
 
+def _login_with_page_captcha(session, username, password, max_attempts=4):
+    """
+    登录页本身就带验证码时（论坛按 IP 信誉决定是否下发）：
+    每轮「取新登录页 → 新 idhash → 拉图 → ddddocr 识别 → action=check 预校验 → 带账号密码+验证码提交」。
+    识别错的码不提交，直接换一张，避免无谓地累加登录失败次数（触发锁定）。
+    """
+    last_msg = "验证码识别失败"
+    for attempt in range(1, max_attempts + 1):
+        html, formhash, loginhash = fetch_login_page(session)
+        if not formhash or not loginhash:
+            return False, "无法解析登录页(formhash/loginhash 缺失)"
+
+        cap = detect_captcha(html)
+        if not cap["idhash"]:
+            # 这一轮页面没要验证码，直接提交
+            ok, msg, _ = _submit_login(session, formhash, loginhash, username, password)
+            if ok:
+                return True, (msg or "登录成功")
+            last_msg = msg
+            continue
+
+        print(f"  [登录] 第 {attempt}/{max_attempts} 次：登录页带验证码 idhash={cap['idhash']}")
+        code, _img = solve_captcha_once(session, cap["idhash"])
+        if not code:
+            last_msg = "验证码识别失败"
+            continue
+
+        # 先调校验接口，确认识别正确再提交登录
+        if not verify_captcha_code(session, cap, code):
+            print("  [登录] 验证码预校验未通过，换一张重试 ...")
+            last_msg = "验证码识别错误"
+            continue
+
+        ok, msg, _ = _submit_login(
+            session, formhash, loginhash, username, password,
+            seccode=code, seccodehash=cap["idhash"],
+        )
+        if ok:
+            return True, (msg or "登录成功(已通过验证码)")
+        last_msg = msg
+        # 账号密码/锁定类错误再重试也没用，直接返回真实原因
+        if any(k in msg for k in ("密码", "用户名", "尝试", "锁定", "禁止", "冻结")):
+            return False, msg
+    return False, last_msg
+
+
 def do_login(session, username, password):
     """
-    账号密码登录（含新 IP 二次验证码挑战）。
+    账号密码登录（含验证码：登录页自带 或 提交后二次挑战）。
     成功返回 (True, 消息)，失败返回 (False, 消息)。
     """
     print("  [登录] 获取登录页 ...")
     html, formhash, loginhash = fetch_login_page(session)
     if not formhash or not loginhash:
         return False, "无法解析登录页(formhash/loginhash 缺失)"
+
+    # 关键分支：登录页里已经有验证码占位（updateseccode / seccode_xxx）时，
+    # 服务端在本次提交就会强制校验验证码，必须识别后再带着账号密码一起提交。
+    # （原版直接裸提交，服务端返回「抱歉，验证码填写错误」且不带 auth，
+    #   代码随即被判定为真失败退出，验证码流程根本没跑起来。）
+    cap = detect_captcha(html)
+    if cap["needed"] and cap["idhash"]:
+        print(f"  [登录] 登录页要求验证码(idhash={cap['idhash']})，先识别再提交")
+        return _login_with_page_captcha(session, username, password)
 
     # 首次尝试：无验证码直接提交（老 IP / 已信任环境通常直接成功）
     ok, msg, resp_html = _submit_login(
@@ -522,17 +616,26 @@ def check_already_signed(html):
 
 
 def extract_formhash(html):
+    # 链接里的 & 可能被转义成 &amp;
+    html = html.replace("&amp;", "&")
     m = re.search(r"fx_checkin:checkin&formhash=([a-f0-9]+)&([a-f0-9]+)", html)
     if m:
         return m.group(1), m.group(2)
+    # 兜底：只带 formhash 的链接
+    m = re.search(r"fx_checkin:checkin&formhash=([a-f0-9]+)", html)
+    if m:
+        return m.group(1), None
     return None, None
 
 
 def do_checkin(session, formhash, fx_formhash):
     url = (
         f"{BASE_URL}/plugin.php?id=fx_checkin:checkin"
-        f"&formhash={formhash}&{fx_formhash}&inajax=1"
+        f"&formhash={formhash}"
     )
+    if fx_formhash:
+        url += f"&{fx_formhash}"
+    url += "&inajax=1"
     headers = {
         "Referer": FORUM_URL,
         "X-Requested-With": "XMLHttpRequest",
