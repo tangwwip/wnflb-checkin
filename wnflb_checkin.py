@@ -60,6 +60,17 @@ def get_cst_time():
     return (utc_now + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def get_trigger_tag():
+    """本次运行的触发来源，方便核对 GitHub 定时档位与实际执行时间"""
+    event = os.environ.get("TRIGGER_EVENT") or os.environ.get("GITHUB_EVENT_NAME", "")
+    cron = os.environ.get("TRIGGER_CRON", "").strip()
+    if event == "schedule":
+        return f"定时触发 cron={cron}" if cron else "定时触发"
+    if event == "workflow_dispatch":
+        return "手动触发"
+    return event or "本地运行"
+
+
 def parse_cookies(raw):
     """Cookie 字符串 -> 字典"""
     cookies = {}
@@ -746,7 +757,8 @@ def main():
     now = get_cst_time()
     print("=" * 50)
     print("  福利吧论坛自动签到")
-    print(f"  模式: {args.mode}   时间: {now}")
+    print(f"  模式: {args.mode}   时间: {now}（北京时间）")
+    print(f"  触发: {get_trigger_tag()}")
     print("=" * 50)
 
     session = requests.Session()

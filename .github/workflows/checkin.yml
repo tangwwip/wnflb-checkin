@@ -1,9 +1,17 @@
 name: 福利吧自动签到
 
+# 说明：GitHub 的 schedule 只按 UTC 解析，且官方明确是“尽力而为”——
+# 高峰期（尤其是每个整点）会排队延迟，负载过高时还可能直接丢掉某一档。
+# 所以这里做了两件事：
+#   1) 分钟位错开整点（7 分），降低撞上整点高峰的概率；
+#   2) 一天排 3 档，配合脚本“今日已签到就退出”的幂等判断，漏签/迟签都能被后一档补上。
+# 时区换算（UTC → 北京时间 +8）：
+#   14:07 UTC → 22:07 北京（晚上主签到）
+#   17:07 UTC → 01:07 北京（跨天补签）
+#   23:07 UTC → 07:07 北京（早上兜底）
 on:
   schedule:
-    # 北京时间 01:00 与 22:00（对应 UTC 17:00 / 14:00）
-    - cron: "0 17,14 * * *"
+    - cron: "7 14,17,23 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -43,4 +51,7 @@ jobs:
           FORUM_COOKIE: ${{ secrets.FORUM_COOKIE }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          # 把“这次是哪一档 cron 触发的”传进脚本，日志里直接看得到触发来源
+          TRIGGER_EVENT: ${{ github.event_name }}
+          TRIGGER_CRON: ${{ github.event.schedule }}
         run: python wnflb_checkin.py
